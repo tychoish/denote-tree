@@ -1947,6 +1947,9 @@ line: `denote-sequence-hierarchy-level' and `denote-sequence-hierarchy-file'
   "Refresh stays in renamed and cloned buffers and retains narrowing."
   (let ((dir (make-temp-file "denote-tree-hierarchy-" t))
         (denote-tree-mode nil)
+        (denote-sequence-hierarchy-mode-hook
+         (remove #'denote-dash--hierarchy-setup-filters
+                 denote-sequence-hierarchy-mode-hook))
         original clone)
     (unwind-protect
         (save-window-excursion
@@ -2007,10 +2010,14 @@ line: `denote-sequence-hierarchy-level' and `denote-sequence-hierarchy-file'
                                (let ((clone (current-buffer)))
                                  (unwind-protect
                                      (progn
+                                       (should-not (eq buffer clone))
                                        (should (denote-dash--hierarchy-mark-overlay root))
                                        (should (seq-some (lambda (ov) (eq (overlay-get ov 'invisible) 'outline))
                                                          (overlays-in (point-min) (point-max))))
                                        (revert-buffer)
+                                       (should (eq (current-buffer) clone))
+                                       (should (seq-some (lambda (ov) (eq (overlay-get ov 'invisible) 'outline))
+                                                         (overlays-in (point-min) (point-max))))
                                        (should (denote-dash--hierarchy-mark-overlay root)))
                                    (kill-buffer clone))))
                            (kill-buffer buffer))))
