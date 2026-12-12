@@ -1371,7 +1371,9 @@ the recipe.  Return the series note's path."
 ;;;###autoload
 (defun denote-tree--following-siblings (seq-id)
   "Return direct siblings of SEQ-ID at or after SEQ-ID, in descending order."
-  (let* ((parent-prefix (denote-sequence--get-prefix-for-siblings seq-id))
+  (let* ((parent-prefix (denote-sequence-join
+                         (butlast (denote-sequence-split seq-id))
+                         (cdr (denote-sequence-and-scheme-p seq-id))))
          (candidates (if (or (null parent-prefix) (string-empty-p (or parent-prefix "")))
                          (denote-sequence-get-all-files)
                        (denote-sequence-get-all-files-with-prefix parent-prefix)))

@@ -838,11 +838,11 @@ the *second* slot instead of the first."
 ;;   reparented ancestor.
 
 (ert-deftest denote-tree-test/upstream-reparent-recursive-type-alternation-bug ()
-  "Upstream denote-sequence-reparent-recursive produces wrong suffix type.
-Expected FAILURE with upstream: child '1a1a' is renamed to '2aa' instead
-of the correct '2a1'.  This test documents the bug for an upstream report."
-  :expected-result (if (and (< emacs-major-version 30)
-                            (featurep 'undercover))
+  "Upstream reparenting preserves suffix types from denote-sequence 0.4.
+Earlier versions rename child '1a1a' to '2aa' instead of '2a1'."
+  :expected-result (if (or (fboundp 'denote-sequence-infer-parent)
+                           (and (< emacs-major-version 30)
+                                (featurep 'undercover)))
                        :passed
                      :failed)
   (let ((dir (make-temp-file "denote-tree-test-upstream-" t))
@@ -1273,6 +1273,25 @@ of silently doing nothing (or, worse, touching files it shouldn't)."
       (ignore-errors (denote-tree-test--kill-dir-buffers dir))
       (ignore-errors (delete-directory dir t)))))
 
+
+(ert-deftest denote-tree-test/following-siblings-uses-public-sequence-api ()
+  "Find nested siblings without the obsolete private parent-prefix helper."
+  (let* ((dir (make-temp-file "denote-nested-sibs-" t))
+         (denote-directory (list dir))
+         (denote-sequence-scheme 'alphanumeric))
+    (unwind-protect
+        (let ((first (denote-tree-test--make-org-note
+                      dir "20240101T100000" "1a1" "First"))
+              (next (denote-tree-test--make-org-note
+                     dir "20240101T100100" "1a2" "Next")))
+          (denote-tree-test--make-org-note dir "20240101T100200" "1a2a" "Child")
+          (denote-tree-test--make-org-note dir "20240101T100300" "1b1" "Cousin")
+          (cl-letf (((symbol-function 'denote-sequence--get-prefix-for-siblings)
+                     (lambda (&rest _) (ert-fail "Obsolete sequence helper called"))))
+            (should (equal (list next first)
+                           (denote-tree--following-siblings "1a1")))))
+      (denote-tree-test--kill-dir-buffers dir)
+      (delete-directory dir t))))
 
 (defun denote-tree-test--insert-hierarchy-tree (tree)
   "Insert TREE, a list of (LEVEL . SEQUENCE), as propertized hierarchy lines.
