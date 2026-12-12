@@ -21,6 +21,11 @@ enabling tree refactoring directly from visited note buffers, Dired, and
 :CUSTOM_ID: features
 :END:
 
+When =denote-dash= enables =dashux-mode= in a hierarchy, =C-c C-c=
+delegates to =dashux-clone=.  The clone carries independent view state,
+fold overlays, and narrowing.  In-place reverts preserve that state.
+=dashux= remains optional for standalone structural tree operations.
+
 - *Sequence Linting & Diagnostics*: Scan notes for mismatches between filename
   signatures and frontmatter, with Flymake and Flycheck diagnostic backends.
 - *Gap Compaction (Repacking)*: Re-index child sequences sequentially (1, 2, 3...

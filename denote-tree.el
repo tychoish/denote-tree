@@ -1641,7 +1641,18 @@ Restored when `denote-tree-mode' is disabled.")
                         'denote-sequence-hierarchy-file file t)))
       (prop-match-beginning match))))
 
+(defvar dashux-mode)
+(declare-function dashux-clone "dashux")
+(declare-function denote-dash-hierarchy-refresh "denote-dash")
+
 (defun denote-tree--hierarchy-revert (prefix depth)
+  "Refresh hierarchy PREFIX and DEPTH, preserving dashux state when enabled."
+  (if (and (bound-and-true-p dashux-mode)
+           (fboundp 'denote-dash-hierarchy-refresh))
+      (denote-dash-hierarchy-refresh)
+    (denote-tree--legacy-hierarchy-revert prefix depth)))
+
+(defun denote-tree--legacy-hierarchy-revert (prefix depth)
   "Refresh the current hierarchy with PREFIX and DEPTH in place."
   (let* ((narrowed (buffer-narrowed-p))
          (root (and narrowed (get-text-property (point-min) 'denote-sequence-hierarchy-file)))
@@ -1675,7 +1686,15 @@ Restored when `denote-tree-mode' is disabled.")
                     (denote-tree--hierarchy-revert prefix depth))))
     buffer))
 
-(defun denote-tree-hierarchy-clone (name)
+(defun denote-tree-hierarchy-clone (&optional name)
+  "Clone this hierarchy with dashux when enabled, otherwise use NAME."
+  (interactive (list (unless (bound-and-true-p dashux-mode)
+                       (read-string "Clone hierarchy name: "))))
+  (if (and (bound-and-true-p dashux-mode) (fboundp 'dashux-clone))
+      (dashux-clone)
+    (denote-tree--legacy-hierarchy-clone name)))
+
+(defun denote-tree--legacy-hierarchy-clone (name)
   "Clone the current hierarchy into a new independent buffer named NAME."
   (interactive "sClone hierarchy name: ")
   (when (string-blank-p name)
@@ -1718,6 +1737,31 @@ Restored when `denote-tree-mode' is disabled.")
       (when narrowed (narrow-to-region start end))
       (goto-char position))
     (switch-to-buffer buffer)))
+
+(defun denote-tree-copy-hierarchy-overlays (source target)
+  "Copy SOURCE's outline overlays, narrowing, and point into TARGET."
+  (let* ((start (with-current-buffer source (point-min)))
+         (end (with-current-buffer source (point-max)))
+         (position (with-current-buffer source (point)))
+         (narrowed (with-current-buffer source (buffer-narrowed-p)))
+         (overlays (with-current-buffer source
+                     (save-restriction
+                       (widen)
+                       (seq-filter (lambda (overlay)
+                                     (eq (overlay-get overlay 'invisible) 'outline))
+                                   (overlays-in (point-min) (point-max)))))))
+    (with-current-buffer target
+      (widen)
+      (seq-do #'delete-overlay
+              (seq-filter (lambda (overlay) (eq (overlay-get overlay 'invisible) 'outline))
+                          (overlays-in (point-min) (point-max))))
+      (seq-do (lambda (overlay)
+                (move-overlay (copy-overlay overlay) (overlay-start overlay)
+                              (overlay-end overlay) target))
+              overlays)
+      (when narrowed (narrow-to-region start end))
+      (goto-char position))
+    target))
 
 (defconst denote-tree--hierarchy-bindings
   '(("s" . denote-tree-new-sibling)
