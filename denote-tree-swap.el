@@ -21,6 +21,12 @@
 ;; is interrupted (or paused after one step) resumes with
 ;; `hitl-plan-resume'.  Targets are Denote identifiers, which survive the
 ;; renames, rather than file names.
+;;
+;; The same `denote-tree' hitl domain hosts the confirmation flow for
+;; multi-file reparent and renumber operations when
+;; `denote-tree-reseq-confirmation' is `hitl': `denote-tree-reseq-review'
+;; turns the renames into a plan with one `rename' step per note and opens
+;; its review buffer, so nothing is renamed until the plan is executed.
 
 ;;; Code:
 
@@ -36,6 +42,7 @@
 (declare-function denote-tree--hierarchy-remap-fold-sequence-many "denote-tree")
 (declare-function denote-tree-target-file "denote-tree")
 (declare-function hitl-plan-execute-one "hitl-plan" (plan))
+(declare-function hitl-plan-review "hitl-plan-ui" (plan-or-id &optional display))
 (defvar denote-tree-after-reseq-functions)
 
 (defun denote-tree-swap--file-for-id (id)
@@ -87,9 +94,84 @@ an interruption finishes only the remaining renames."
   :apply (lambda (&rest _) (denote-tree-swap--move hitl-plan-current-target))
   :describe (lambda (&rest _) "move subtree to its target sequence"))
 
+(defun denote-tree-swap--rename (target)
+  "Rename only TARGET's note from its :from sequence to its :seq sequence.
+Unlike `denote-tree-swap--move' this leaves descendants alone, since a
+reseq plan carries one step for each note.  Does nothing when the note
+already sits at :seq, so rerunning a step is safe."
+  (let* ((file (plist-get target :file))
+         (from (plist-get target :from))
+         (to (plist-get target :seq))
+         (current (denote-retrieve-filename-signature file)))
+    (cond
+     ((equal current to) nil)
+     ((not (equal current from))
+      (error "Note %s is at %s, expected %s or %s" (plist-get target :id) current from to))
+     (t (denote-tree--apply-reseq-plan (list (cons file to)))))))
+
+(hitl-plan-register-op 'denote-tree 'rename
+  :label "rename note"
+  :apply (lambda (&rest _) (denote-tree-swap--rename hitl-plan-current-target))
+  :describe (lambda (&rest _) "rename note to its target sequence"))
+
 (defun denote-tree-swap--target (file seq to)
   "Return a swap target plist moving FILE (at SEQ) to sequence TO."
   (list :id (denote-retrieve-filename-identifier file) :from seq :seq to))
+
+;;;###autoload
+(defun denote-tree-reseq-create-plan (reseq-plan operation-verb)
+  "Return a saved, unexecuted hitl plan that carries out RESEQ-PLAN.
+RESEQ-PLAN is a list of (FILE . NEW-SEQ) pairs from
+`denote-tree--recursive-reseq-plan'; it gets one `rename' step per note,
+descendants first.  A failed step pauses the plan before later renames.
+OPERATION-VERB, such as \"Reparent\", starts the plan's description.
+Once steps land, `denote-tree-swap--after-reseq' follows folded sequences
+and runs `denote-tree-after-reseq-functions'."
+  (hitl-plan-create
+   :domain 'denote-tree
+   :description (format "%s %d note%s" operation-verb (length reseq-plan)
+                        (if (= (length reseq-plan) 1) "" "s"))
+   :ops '((rename))
+   :execution 'steps
+   :metadata (list :reseq t)
+   :targets (thread-last reseq-plan
+              (seq-map (pcase-lambda (`(,file . ,new-seq))
+                         (denote-tree-swap--target
+                          file (denote-retrieve-filename-signature file) new-seq)))
+              (seq-sort-by (lambda (target)
+                             (denote-sequence-depth (plist-get target :from)))
+                           #'>))))
+
+;;;###autoload
+(defun denote-tree-reseq-review (reseq-plan operation-verb)
+  "Open a hitl review buffer for RESEQ-PLAN and return its plan.
+The notes are renamed only when the plan is executed from the review
+buffer.  See `denote-tree-reseq-create-plan' and
+`denote-tree-reseq-confirmation'."
+  (require 'hitl-plan-ui)
+  (let ((plan (denote-tree-reseq-create-plan reseq-plan operation-verb)))
+    (hitl-plan-review plan)
+    plan))
+
+(defun denote-tree-swap--after-reseq (_file steps plan)
+  "Finish the renames STEPS of reseq PLAN just applied.
+Remaps persisted folds from each old sequence to its new one and runs
+`denote-tree-after-reseq-functions' once with the renamed (FILE . NEW-SEQ)
+pairs.  Ignores plans that are not reseq plans in the `denote-tree' domain."
+  (when (and (hitl-plan-in-domain-p plan 'denote-tree)
+             (plist-get (hitl-plan-metadata plan) :reseq))
+    (let ((targets (seq-map #'hitl-plan-step-target steps)))
+      (denote-tree--hierarchy-remap-fold-sequence-many
+       (seq-map (lambda (target) (cons (plist-get target :from) (plist-get target :seq)))
+                targets))
+      (run-hook-with-args
+       'denote-tree-after-reseq-functions
+       (seq-keep (lambda (target)
+                   (when-let* ((file (denote-tree-swap--file-for-id (plist-get target :id))))
+                     (cons file (plist-get target :seq))))
+                 targets)))))
+
+(add-hook 'hitl-plan-after-apply-functions #'denote-tree-swap--after-reseq)
 
 (defun denote-tree-swap--execute-one (plan)
   "Execute the first step of a newly created swap PLAN and pause it."

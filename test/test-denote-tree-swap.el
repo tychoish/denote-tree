@@ -114,5 +114,137 @@ Binds `dir' and `hitl-plan-directory'."
       (should-error (denote-tree-swap-create-plan a kid) :type 'user-error)
       (should-error (denote-tree-swap-create-plan a a) :type 'user-error))))
 
+(ert-deftest denote-tree-swap-test/rename-moves-only-its-own-note ()
+  "A `rename' target moves one note and leaves its descendants alone."
+  (denote-tree-swap-test--with-notes
+      (("20240101T100000" "1" "A") ("20240101T100100" "1a" "A kid"))
+    (denote-tree-swap--rename
+     (denote-tree-swap--resolve (list :id "20240101T100000" :from "1" :seq "5")))
+    (should (equal "5" (denote-tree-swap-test--sig dir "20240101T100000")))
+    (should (equal "1a" (denote-tree-swap-test--sig dir "20240101T100100")))
+    ;; Already at the target: a rerun is a no-op.
+    (denote-tree-swap--rename
+     (denote-tree-swap--resolve (list :id "20240101T100000" :from "1" :seq "5")))
+    (should (equal "5" (denote-tree-swap-test--sig dir "20240101T100000")))
+    ;; Somewhere unexpected: refuse rather than guess.
+    (should-error
+     (denote-tree-swap--rename
+      (denote-tree-swap--resolve (list :id "20240101T100000" :from "9" :seq "7"))))))
+
+(ert-deftest denote-tree-swap-test/reseq-plan-waits-for-execution ()
+  "Creating a reseq plan renames nothing; executing it renames each note."
+  (denote-tree-swap-test--with-notes
+      (("20240101T100000" "1" "A") ("20240101T100100" "1a" "A kid")
+       ("20240101T100200" "2" "B"))
+    (let* ((root (denote-tree-swap-test--file dir "20240101T100000"))
+           (reseq (denote-tree--recursive-reseq-plan root "3"))
+           (plan (denote-tree-reseq-create-plan reseq "Renumber")))
+      (should (eq (hitl-plan-domain plan) 'denote-tree))
+      (should (= 2 (length (hitl-plan-steps plan))))
+      (should (equal "1" (denote-tree-swap-test--sig dir "20240101T100000")))
+      (should (equal "1a" (denote-tree-swap-test--sig dir "20240101T100100")))
+      (hitl-plan-execute plan)
+      (should (eq (hitl-plan-status plan) 'complete))
+      (should (equal "3" (denote-tree-swap-test--sig dir "20240101T100000")))
+      (should (equal "3a" (denote-tree-swap-test--sig dir "20240101T100100")))
+      (should (equal "2" (denote-tree-swap-test--sig dir "20240101T100200"))))))
+
+(ert-deftest denote-tree-swap-test/reseq-plan-remaps-folds-and-runs-hook ()
+  "Executing a reseq plan follows folded sequences and fires the reseq hook once."
+  (denote-tree-swap-test--with-notes
+      (("20240101T100000" "1" "A") ("20240101T100100" "1a" "A kid"))
+    (let* ((root (denote-tree-swap-test--file dir "20240101T100000"))
+           (denote-tree-hierarchy-fold-sequences '("1a"))
+           (calls nil)
+           (denote-tree-after-reseq-functions
+            (list (lambda (reseq) (push reseq calls))))
+           (plan (denote-tree-reseq-create-plan
+                  (denote-tree--recursive-reseq-plan root "3") "Renumber")))
+      (hitl-plan-execute plan)
+      (should (equal '("3a") denote-tree-hierarchy-fold-sequences))
+      (should (= 1 (length calls)))
+      (should (equal '("3a" "3")
+                     (seq-map (lambda (pair) (denote-retrieve-filename-signature (car pair)))
+                              (car calls)))))))
+
+(ert-deftest denote-tree-swap-test/reseq-pauses-descendants-first-and-resumes ()
+  "A saved reseq plan resumes without repeating completed descendant renames."
+  (denote-tree-swap-test--with-notes
+      (("20240101T100000" "1" "A") ("20240101T100100" "1a" "A kid")
+       ("20240101T100200" "1a1" "A grandkid"))
+    (let* ((root (denote-tree-swap-test--file dir "20240101T100000"))
+           (denote-tree-hierarchy-fold-sequences '("1" "1a" "1a1"))
+           (calls nil)
+           (denote-tree-after-reseq-functions
+            (list (lambda (reseq) (push reseq calls))))
+           (plan (denote-tree-reseq-create-plan
+                  (denote-tree--recursive-reseq-plan root "3") "Renumber")))
+      (denote-tree-swap--execute-one plan)
+      (should (eq (hitl-plan-status plan) 'paused))
+      (should (equal "1" (denote-tree-swap-test--sig dir "20240101T100000")))
+      (should (equal "1a" (denote-tree-swap-test--sig dir "20240101T100100")))
+      (should (equal "3a1" (denote-tree-swap-test--sig dir "20240101T100200")))
+      (should (equal '("1" "1a" "3a1") denote-tree-hierarchy-fold-sequences))
+      (should (= 1 (length calls)))
+      (should (= 1 (length (car calls))))
+      (setq plan (hitl-plan-load (hitl-plan-id plan)))
+      (hitl-plan-execute plan)
+      (should (eq (hitl-plan-status plan) 'complete))
+      (should (equal "3" (denote-tree-swap-test--sig dir "20240101T100000")))
+      (should (equal "3a" (denote-tree-swap-test--sig dir "20240101T100100")))
+      (should (equal "3a1" (denote-tree-swap-test--sig dir "20240101T100200")))
+      (should (equal '("3" "3a" "3a1") denote-tree-hierarchy-fold-sequences))
+      (should (= 2 (length calls)))
+      (should (= 2 (length (car calls)))))))
+
+(ert-deftest denote-tree-swap-test/reseq-failure-blocks-parent-until-retry ()
+  "A changed descendant blocks its parent until the failed step is retried."
+  (denote-tree-swap-test--with-notes
+      (("20240101T100000" "1" "A") ("20240101T100100" "1a" "A kid"))
+    (let* ((root (denote-tree-swap-test--file dir "20240101T100000"))
+           (child (denote-tree-swap-test--file dir "20240101T100100"))
+           (plan (denote-tree-reseq-create-plan
+                  (denote-tree--recursive-reseq-plan root "3") "Renumber")))
+      (denote-tree--apply-reseq-plan (list (cons child "9")))
+      (hitl-plan-execute plan)
+      (should (eq (hitl-plan-status plan) 'paused))
+      (should (eq (hitl-plan-step-status (car (hitl-plan-steps plan))) 'failed))
+      (should (equal "1" (denote-tree-swap-test--sig dir "20240101T100000")))
+      (should (equal "9" (denote-tree-swap-test--sig dir "20240101T100100")))
+      (denote-tree--apply-reseq-plan
+       (list (cons (denote-tree-swap-test--file dir "20240101T100100") "1a")))
+      (hitl-plan-retry-step plan (hitl-plan-step-id (car (hitl-plan-steps plan))))
+      (hitl-plan-execute plan)
+      (should (eq (hitl-plan-status plan) 'complete))
+      (should (equal "3" (denote-tree-swap-test--sig dir "20240101T100000")))
+      (should (equal "3a" (denote-tree-swap-test--sig dir "20240101T100100"))))))
+
+(ert-deftest denote-tree-swap-test/reseq-order-is-independent-of-file-order ()
+  "Descendants precede parents even when the parent was created later."
+  (denote-tree-swap-test--with-notes
+      (("20240101T100000" "1" "A") ("20240101T100200" "1a" "A kid")
+       ("20240101T100100" "1a1" "A grandkid"))
+    (let* ((root (denote-tree-swap-test--file dir "20240101T100000"))
+           (reseq (denote-tree--recursive-reseq-plan root "3"))
+           (original (copy-tree reseq))
+           (plan (denote-tree-reseq-create-plan reseq "Renumber")))
+      (should (equal reseq original))
+      (should (equal '("1a1" "1a" "1")
+                     (seq-map (lambda (step)
+                                (plist-get (hitl-plan-step-target step) :from))
+                              (hitl-plan-steps plan)))))))
+
+(ert-deftest denote-tree-swap-test/other-denote-tree-plans-do-not-fire-reseq-hook ()
+  "A swap plan must not also run the reseq hook from the reseq after-apply hook."
+  (denote-tree-swap-test--with-notes
+      (("20240101T100000" "1" "A") ("20240101T100200" "2" "B"))
+    (let* ((calls 0)
+           (denote-tree-after-reseq-functions
+            (list (lambda (_plan) (setq calls (1+ calls))))))
+      (denote-tree-swap (denote-tree-swap-test--file dir "20240101T100000")
+                        (denote-tree-swap-test--file dir "20240101T100200"))
+      ;; one `move' per target runs the hook itself: three targets, three calls
+      (should (= 3 calls)))))
+
 (provide 'test-denote-tree-swap)
 ;;; test-denote-tree-swap.el ends here

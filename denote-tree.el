@@ -40,6 +40,7 @@
 (autoload 'annotated-completing-read-table "annotated-completing-read")
 
 (declare-function dired-get-marked-files "dired")
+(declare-function denote-tree-reseq-review "denote-tree-swap")
 (declare-function flymake-make-diagnostic "flymake")
 (declare-function flycheck-define-generic-checker "flycheck")
 (declare-function flycheck-error-new-at "flycheck")
@@ -76,6 +77,18 @@ Each function is called with four arguments:
   (SEQ-A SEQ-B FILES-A FILES-B)."
   :group 'denote-tree
   :type 'hook)
+
+(defcustom denote-tree-reseq-confirmation 'prompt
+  "How a multi-file reparent or renumber is confirmed.
+`prompt' shows a rename preview and asks `yes-or-no-p', then renames
+everything at once.  `hitl' turns the renames into a `hitl-plan' and opens
+its review buffer: the notes are renamed only when the plan is executed
+there, so the change can be inspected, stepped through, or resumed.  A
+single-file operation has nothing to review and is always applied
+directly."
+  :group 'denote-tree
+  :type '(choice (const :tag "Preview and prompt" prompt)
+                 (const :tag "Review as a hitl plan" hitl)))
 
 ;;; Sequence utilities
 
@@ -1056,16 +1069,28 @@ PLAN is a list of (FILE . NEW-SEQ) pairs, as returned by
 `denote-tree--recursive-reseq-plan'.  When PLAN has only one entry (the
 target file has no descendants), applies it directly with no prompt — the
 operation can only ever affect that one file.  When PLAN has more than one
-entry, pops the same *Denote Repack Preview* buffer used by
-`denote-tree-repack-children' and asks for confirmation before
-renaming anything; declining leaves every file untouched.
+entry, `denote-tree-reseq-confirmation' decides: `prompt' pops the same
+*Denote Repack Preview* buffer used by `denote-tree-repack-children' and
+asks for confirmation before renaming anything, where declining leaves
+every file untouched; `hitl' hands PLAN to a `hitl-plan' review buffer
+\(see `denote-tree-reseq-review') and renames nothing until that plan runs.
 
 OPERATION-VERB names the operation for the confirmation prompt and the
 cancellation message (e.g. \"Reparent\", \"Renumber\").
 
-Returns non-nil if PLAN was applied, nil if the user declined."
-  (if (<= (length plan) 1)
-      (progn (denote-tree--apply-reseq-plan plan) t)
+Returns non-nil if PLAN was applied, nil if the user declined or the
+renames were deferred to a hitl plan."
+  (cond
+   ((<= (length plan) 1)
+    (denote-tree--apply-reseq-plan plan)
+    t)
+   ((eq denote-tree-reseq-confirmation 'hitl)
+    (require 'denote-tree-swap)
+    (denote-tree-reseq-review plan operation-verb)
+    (message "%s: review the plan, then execute it to rename %d files."
+             operation-verb (length plan))
+    nil)
+   (t
     (let ((prev-buf (denote-tree--repack-preview-buffer plan)))
       (pop-to-buffer prev-buf)
       (if (yes-or-no-p (format "%s %d files (this note + %d descendant%s) as previewed? "
@@ -1077,7 +1102,7 @@ Returns non-nil if PLAN was applied, nil if the user declined."
             t)
         (denote-tree--dismiss-repack-preview prev-buf)
         (message "%s cancelled; no files were changed." operation-verb)
-        nil))))
+        nil)))))
 
 (defun denote-tree--execute-reseq (current-file new-seq operation-verb)
   "Execute recursive resequence of CURRENT-FILE to NEW-SEQ with OPERATION-VERB."

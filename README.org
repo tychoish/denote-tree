@@ -115,6 +115,19 @@ fold overlays, and narrowing.  In-place reverts preserve that state.
 | =denote-tree-hierarchy-auto-fold-min-size=| =nil=   | Auto-fold trees with note count <= this value            |
 | =denote-tree-hierarchy-auto-fold-max-size=| =nil=   | Auto-fold trees with note count > this value             |
 | =denote-tree-hierarchy-fold-sequences=    | =nil=   | Persisted list of sequence IDs to keep folded            |
+| =denote-tree-reseq-confirmation=         | =prompt= | Confirm recursive moves with a preview or a HITL plan |
+
+Set =denote-tree-reseq-confirmation= to =hitl= to review multi-file
+reparenting and renumbering in =hitl-plan-review=.  The default =prompt=
+keeps the preview and yes/no confirmation.  Single-file moves apply
+directly with either setting.
+
+HITL review saves a plan without renaming any notes.  Execute it from the
+review buffer to rename descendants before their parent, one note per
+step.  Failed steps pause execution before later renames.  A paused plan
+can be continued with =hitl-plan-resume=; completed renames are not
+repeated.  Folded sequences and =denote-tree-after-reseq-functions= follow
+the steps completed during each execution.
 
 * Hooks
 :PROPERTIES:

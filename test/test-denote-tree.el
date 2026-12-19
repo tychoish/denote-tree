@@ -420,6 +420,54 @@ descendants to a new top-level sequence, instead of requiring
       (ignore-errors (denote-tree-test--kill-dir-buffers dir))
       (ignore-errors (delete-directory dir t)))))
 
+(ert-deftest denote-tree-test/reparent-recursive-hitl-defers-to-review-plan ()
+  "With `hitl' confirmation, a multi-file reparent hands a plan to review.
+Nothing is renamed until the plan executes, and there is no `yes-or-no-p'."
+  (let ((dir (make-temp-file "denote-tree-test-" t)))
+    (unwind-protect
+        (let* ((denote-sequence-scheme 'alphanumeric)
+               (denote-tree-reseq-confirmation 'hitl)
+               (hitl-plan-directory (expand-file-name "plans" dir))
+               (_root  (denote-tree-test--make-org-note dir "20240101T100000" "1a1"  "Root"))
+               (_child (denote-tree-test--make-org-note dir "20240101T110000" "1a1a" "Child"))
+               (_target (denote-tree-test--make-org-note dir "20240101T120000" "2"    "Target"))
+               (denote-directory (list dir))
+               (root-file (car (directory-files dir t "20240101T100000==")))
+               (target-file (car (directory-files dir t "20240101T120000==")))
+               reviewed)
+          (cl-letf (((symbol-function 'yes-or-no-p)
+                     (lambda (&rest _) (error "Should not prompt")))
+                    ((symbol-function 'hitl-plan-review)
+                     (lambda (plan &rest _) (setq reviewed plan))))
+            (denote-tree-reparent-recursive root-file target-file))
+          (should reviewed)
+          (should (= 2 (length (hitl-plan-steps reviewed))))
+          (should (directory-files dir nil "20240101T100000==1a1--"))
+          (should (directory-files dir nil "20240101T110000==1a1a--"))
+          (hitl-plan-execute reviewed)
+          (denote-tree-test--kill-dir-buffers dir)
+          (should (directory-files dir nil "20240101T100000==2a--"))
+          (should (directory-files dir nil "20240101T110000==2a1--")))
+      (ignore-errors (denote-tree-test--kill-dir-buffers dir))
+      (ignore-errors (delete-directory dir t)))))
+
+(ert-deftest denote-tree-test/reparent-hitl-single-file-applies-directly ()
+  "A one-file reseq has nothing to review, so `hitl' confirmation applies it."
+  (let ((dir (make-temp-file "denote-tree-test-" t)))
+    (unwind-protect
+        (let* ((denote-sequence-scheme 'alphanumeric)
+               (denote-tree-reseq-confirmation 'hitl)
+               (_root (denote-tree-test--make-org-note dir "20240101T100000" "1a1" "Root"))
+               (denote-directory (list dir))
+               (root-file (car (directory-files dir t "20240101T100000=="))))
+          (cl-letf (((symbol-function 'hitl-plan-review)
+                     (lambda (&rest _) (error "Should not review"))))
+            (denote-tree-reparent-recursive root-file nil))
+          (denote-tree-test--kill-dir-buffers dir)
+          (should (directory-files dir nil "20240101T100000==2--")))
+      (ignore-errors (denote-tree-test--kill-dir-buffers dir))
+      (ignore-errors (delete-directory dir t)))))
+
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; denote-tree-renumber-recursive
 
