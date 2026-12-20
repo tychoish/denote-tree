@@ -423,6 +423,7 @@ descendants to a new top-level sequence, instead of requiring
 (ert-deftest denote-tree-test/reparent-recursive-hitl-defers-to-review-plan ()
   "With `hitl' confirmation, a multi-file reparent hands a plan to review.
 Nothing is renamed until the plan executes, and there is no `yes-or-no-p'."
+  (require 'hitl-plan-ui)
   (let ((dir (make-temp-file "denote-tree-test-" t)))
     (unwind-protect
         (let* ((denote-sequence-scheme 'alphanumeric)
