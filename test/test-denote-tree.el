@@ -780,6 +780,66 @@ the *second* slot instead of the first."
       (ignore-errors (denote-tree-test--kill-dir-buffers dir))
       (ignore-errors (delete-directory dir t)))))
 
+(ert-deftest denote-tree-test/repack-hitl-defers-to-review-plan ()
+  "With `hitl' confirmation, repack stages all renames in one review plan."
+  (require 'hitl-plan-ui)
+  (let ((dir (make-temp-file "denote-tree-test-" t)))
+    (unwind-protect
+        (let* ((denote-sequence-scheme 'alphanumeric)
+               (denote-tree-reseq-confirmation 'hitl)
+               (hitl-plan-directory (expand-file-name "plans" dir))
+               (_f1  (denote-tree-test--make-org-note dir "20240101T100000" "1"  "One"))
+               (_f2  (denote-tree-test--make-org-note dir "20240101T110000" "2"  "Two"))
+               (_f4  (denote-tree-test--make-org-note dir "20240101T120000" "4"  "Four"))
+               (_f4a (denote-tree-test--make-org-note dir "20240101T125000" "4a" "FourChild"))
+               (_f5  (denote-tree-test--make-org-note dir "20240101T130000" "5"  "Five"))
+               (_f5a (denote-tree-test--make-org-note dir "20240101T135000" "5a" "FiveChild"))
+               (denote-directory (list dir))
+               (after-calls nil)
+               (hook-fn (lambda (plan) (push plan after-calls)))
+               reviewed)
+          (add-hook 'denote-tree-after-reseq-functions hook-fn)
+          (unwind-protect
+              (cl-letf (((symbol-function 'yes-or-no-p)
+                         (lambda (&rest _) (error "Should not prompt")))
+                        ((symbol-function 'hitl-plan-review)
+                         (lambda (plan &rest _) (setq reviewed plan))))
+                (denote-tree-repack-children "")
+                (should reviewed)
+                (should (= 1 (length (hitl-plan-steps reviewed))))
+                ;; Nothing renamed before plan execution.
+                (should (directory-files dir nil "20240101T120000==4--"))
+                (should (directory-files dir nil "20240101T135000==5a--"))
+                (hitl-plan-execute reviewed)
+                (denote-tree-test--kill-dir-buffers dir)
+                (should (directory-files dir nil "20240101T120000==3--"))
+                (should (directory-files dir nil "20240101T125000==3a--"))
+                (should (directory-files dir nil "20240101T130000==4--"))
+                (should (directory-files dir nil "20240101T135000==4a--"))
+                (should (= 1 (length after-calls)))
+                ;; Re-running the same repack triples is idempotent.
+                (let* ((op (hitl-plan-step-op (car (hitl-plan-steps reviewed))))
+                       (renames (nth 1 (hitl-plan-op-args op))))
+                  (should-not (denote-tree-swap--repack renames))))
+            (remove-hook 'denote-tree-after-reseq-functions hook-fn)))
+      (ignore-errors (denote-tree-test--kill-dir-buffers dir))
+      (ignore-errors (delete-directory dir t)))))
+
+(ert-deftest denote-tree-test/repack-hitl-no-gaps-is-noop ()
+  "With `hitl' confirmation, compact children create no plan."
+  (let ((dir (make-temp-file "denote-tree-test-" t)))
+    (unwind-protect
+        (let* ((denote-sequence-scheme 'alphanumeric)
+               (denote-tree-reseq-confirmation 'hitl)
+               (_f1 (denote-tree-test--make-org-note dir "20240101T100000" "1" "One"))
+               (_f2 (denote-tree-test--make-org-note dir "20240101T110000" "2" "Two"))
+               (denote-directory (list dir)))
+          (cl-letf (((symbol-function 'hitl-plan-review)
+                     (lambda (&rest _) (error "Should not review"))))
+            (denote-tree-repack-children "")))
+      (ignore-errors (denote-tree-test--kill-dir-buffers dir))
+      (ignore-errors (delete-directory dir t)))))
+
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; denote-tree-swap-with-parent — complete file/buffer cleanup

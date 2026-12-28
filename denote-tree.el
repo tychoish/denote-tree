@@ -43,6 +43,7 @@
 
 (declare-function dired-get-marked-files "dired")
 (declare-function denote-tree-reseq-review "denote-tree-swap")
+(declare-function denote-tree-repack-review "denote-tree-swap")
 (declare-function org-element-cache-reset "org-element")
 (declare-function flymake-make-diagnostic "flymake")
 (declare-function flycheck-define-generic-checker "flycheck")
@@ -82,13 +83,14 @@ Each function is called with four arguments:
   :type 'hook)
 
 (defcustom denote-tree-reseq-confirmation 'prompt
-  "How a multi-file reparent or renumber is confirmed.
+  "How a multi-file reparent, renumber, or repack is confirmed.
 `prompt' shows a rename preview and asks `yes-or-no-p', then renames
 everything at once.  `hitl' turns the renames into a `hitl-plan' and opens
 its review buffer: the notes are renamed only when the plan is executed
-there, so the change can be inspected, stepped through, or resumed.  A
-single-file operation has nothing to review and is always applied
-directly."
+there, so the change can be inspected, stepped through, or resumed.
+Repack plans always execute in a single atomic staged step to prevent
+sibling collisions.  A single-file reparent or renumber has nothing to
+review and is always applied directly."
   :group 'denote-tree
   :type '(choice (const :tag "Preview and prompt" prompt)
                  (const :tag "Review as a hitl plan" hitl)))
@@ -782,6 +784,12 @@ untouched.  Works from `denote-tree-mode', `denote-dash-mode',
       (cond
        ((null to-rename)
         (message "Sequences for %s already compact." (or prefix "(root)")))
+       ((eq denote-tree-reseq-confirmation 'hitl)
+        (let ((plan (denote-tree--repack-plan to-rename)))
+          (require 'denote-tree-swap)
+          (prog1 (denote-tree-repack-review plan prefix)
+            (message "Repack: review the plan, then execute it to rename %d file%s."
+                     (length plan) (if (= (length plan) 1) "" "s")))))
        (t
         (let* ((plan (denote-tree--repack-plan to-rename))
                (prev-buf (denote-tree--repack-preview-buffer plan)))

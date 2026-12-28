@@ -40,6 +40,8 @@
 
 (declare-function denote-tree--recursive-reseq-plan "denote-tree")
 (declare-function denote-tree--apply-reseq-plan "denote-tree")
+(declare-function denote-tree--apply-repack-plan "denote-tree")
+(declare-function denote-tree--fix-all-frontmatter-silent "denote-tree")
 (declare-function denote-tree--hierarchy-remap-fold-sequence-many "denote-tree")
 (declare-function denote-tree-redate "denote-tree" (file new-id &optional repo-scope))
 (declare-function denote-tree-target-file "denote-tree")
@@ -157,6 +159,51 @@ already sits at :seq, so rerunning a step is safe."
   :apply (lambda (&rest _) (denote-tree-swap--rename hitl-plan-current-target))
   :describe (lambda (&rest _) "rename note to its target sequence"))
 
+(defun denote-tree-swap--repack (renames)
+  "Atomically apply staged repack RENAMES.
+Each element of RENAMES is `(ID FROM TO)'.  Entries already at TO are
+skipped so reruns are idempotent; any remaining entry not at FROM signals
+an error before staging begins."
+  (let ((file-plan nil)
+        (fold-map nil))
+    (dolist (entry renames)
+      (pcase-let ((`(,id ,from ,to) entry))
+        (let* ((file (or (denote-tree-swap--file-for-id id)
+                         (error "Cannot find note for identifier %s" id)))
+               (current (denote-retrieve-filename-signature file)))
+          (cond
+           ((equal current to) nil)
+           ((not (equal current from))
+            (error "Note %s is at %s, expected %s or %s" id current from to))
+           (t
+            (push (cons file to) file-plan)
+            (push (cons from to) fold-map))))))
+    (when file-plan
+      (setq file-plan (nreverse file-plan))
+      (setq fold-map (nreverse fold-map))
+      (denote-tree--hierarchy-remap-fold-sequence-many fold-map)
+      (denote-tree--apply-repack-plan file-plan)
+      (denote-tree--fix-all-frontmatter-silent)
+      (run-hook-with-args 'denote-tree-after-reseq-functions file-plan))))
+
+(defun denote-tree-swap--repack-describe (prefix renames)
+  "Return a concise description for repacking RENAMES under PREFIX."
+  (let* ((sample (seq-take renames 6))
+         (summary (mapconcat (pcase-lambda (`(,_id ,from ,to))
+                               (format "%s→%s" from to))
+                             sample ", "))
+         (more (if (> (length renames) (length sample)) ", ..." "")))
+    (format "repack %d file%s under %s: %s%s"
+            (length renames)
+            (if (= (length renames) 1) "" "s")
+            (or prefix "(root)")
+            summary more)))
+
+(hitl-plan-register-op 'denote-tree 'repack
+  :label "repack children"
+  :apply (lambda (_prefix renames) (denote-tree-swap--repack renames))
+  :describe #'denote-tree-swap--repack-describe)
+
 (defun denote-tree-swap--redate-from-json (json)
   "Convert JSON object into `(NEW-ID REPO-SCOPE)' for the `redate' op."
   (let ((new-id (denote-tree-swap--json-value
@@ -254,6 +301,48 @@ Nothing is renamed until the plan is executed.  See
 `denote-tree-redate-create-plan' for ENTRIES, REPO-SCOPE, and DESCRIPTION."
   (require 'hitl-plan-ui)
   (let ((plan (denote-tree-redate-create-plan entries repo-scope description)))
+    (hitl-plan-review plan)
+    plan))
+
+;;;###autoload
+(defun denote-tree-repack-create-plan (repack-plan prefix)
+  "Return a saved, unexecuted hitl plan that atomically executes REPACK-PLAN.
+REPACK-PLAN is a list of `(FILE . NEW-SEQ)' pairs from
+`denote-tree--repack-plan'; all renames are staged together inside a
+single `repack' step so sibling compaction never collides.  PREFIX is
+the parent sequence string, or nil for root."
+  (unless repack-plan
+    (user-error "Nothing to repack for %s" (or prefix "(root)")))
+  (let* ((renames (seq-map (pcase-lambda (`(,file . ,new-seq))
+                             (list (denote-retrieve-filename-identifier file)
+                                   (denote-retrieve-filename-signature file)
+                                   new-seq))
+                           repack-plan))
+         (first-id (caar renames))
+         (target (list :id first-id
+                       :from (or prefix "(root)")
+                       :seq (format "%d rename%s"
+                                    (length renames)
+                                    (if (= (length renames) 1) "" "s")))))
+    (hitl-plan-create
+     :domain 'denote-tree
+     :description (format "Repack %d note%s under %s"
+                          (length renames)
+                          (if (= (length renames) 1) "" "s")
+                          (or prefix "(root)"))
+     :execution 'steps
+     :metadata (list :repack t)
+     :steps (list (list :op (list 'repack prefix renames)
+                        :target target)))))
+
+;;;###autoload
+(defun denote-tree-repack-review (repack-plan prefix)
+  "Open a hitl review buffer for REPACK-PLAN under PREFIX and return its plan.
+The notes are renamed atomically only when the plan is executed from the
+review buffer.  See `denote-tree-repack-create-plan' and
+`denote-tree-reseq-confirmation'."
+  (require 'hitl-plan-ui)
+  (let ((plan (denote-tree-repack-create-plan repack-plan prefix)))
     (hitl-plan-review plan)
     plan))
 
