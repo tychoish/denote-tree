@@ -30,6 +30,7 @@
 
 ;;; Code:
 
+(require 'map)
 (require 'seq)
 (require 'subr-x)
 (require 'denote)
@@ -40,6 +41,7 @@
 (declare-function denote-tree--recursive-reseq-plan "denote-tree")
 (declare-function denote-tree--apply-reseq-plan "denote-tree")
 (declare-function denote-tree--hierarchy-remap-fold-sequence-many "denote-tree")
+(declare-function denote-tree-redate "denote-tree" (file new-id &optional repo-scope))
 (declare-function denote-tree-target-file "denote-tree")
 (declare-function hitl-plan-execute-one "hitl-plan" (plan))
 (declare-function hitl-plan-review "hitl-plan-ui" (plan-or-id &optional display))
@@ -56,10 +58,50 @@
     (append (list :file file) target)))
 
 (defun denote-tree-swap--format (target)
-  "Return (FILE . LABEL) columns describing swap TARGET."
-  (cons (or (denote-tree-swap--file-for-id (plist-get target :id))
-            (plist-get target :id))
-        (format "%s → %s" (plist-get target :from) (plist-get target :seq))))
+  "Return (FILE . LABEL) columns describing TARGET."
+  (let ((id (plist-get target :id))
+        (from (plist-get target :from))
+        (seq (plist-get target :seq))
+        (new-id (plist-get target :new-id)))
+    (cons (or (denote-tree-swap--file-for-id id) id)
+          (cond
+           ((and from seq) (format "%s → %s" from seq))
+           (new-id (format "%s → %s" id new-id))
+           (t (or (plist-get target :label)
+                  (plist-get target :phrase)
+                  id))))))
+
+(defun denote-tree-swap--valid-id-p (id)
+  "Return non-nil if ID is a valid Denote identifier YYYYMMDDTHHMMSS."
+  (and (stringp id)
+       (string-match-p "\\`[0-9]\\{8\\}T[0-9]\\{6\\}\\'" id)))
+
+(defun denote-tree-swap--json-value (obj &rest keys)
+  "Return the first value present in OBJ under any key in KEYS."
+  (catch 'found
+    (dolist (key keys)
+      (when (map-contains-key obj key)
+        (throw 'found (map-elt obj key))))
+    nil))
+
+(defun denote-tree-swap--sanitize-target (target)
+  "Normalize an explicit MCP TARGET into a `denote-tree' target plist."
+  (unless (or (hash-table-p target) (listp target))
+    (user-error "Denote tree target must be an object: %S" target))
+  (let ((id (denote-tree-swap--json-value target :id 'id "id")))
+    (unless (denote-tree-swap--valid-id-p id)
+      (user-error "Denote tree target requires valid `id': %S" id))
+    (let ((plist (list :id id)))
+      (dolist (spec '((:from :from from "from")
+                      (:seq :seq seq "seq")
+                      (:new-id :new-id :new_id new-id new_id "new-id" "new_id")
+                      (:label :label label "label")
+                      (:phrase :phrase phrase "phrase")
+                      (:commit :commit commit "commit")))
+        (when-let* ((val (apply #'denote-tree-swap--json-value target (cdr spec))))
+          (when (stringp val)
+            (setq plist (plist-put plist (car spec) val)))))
+      plist)))
 
 (defun denote-tree-swap--move (target)
   "Move TARGET's subtree from its :from sequence to its :seq sequence.
@@ -87,6 +129,7 @@ an interruption finishes only the remaining renames."
 (hitl-plan-register-domain 'denote-tree
   :label "Denote tree"
   :resolve-target #'denote-tree-swap--resolve
+  :sanitize-target #'denote-tree-swap--sanitize-target
   :format-target #'denote-tree-swap--format)
 
 (hitl-plan-register-op 'denote-tree 'move
@@ -114,9 +157,105 @@ already sits at :seq, so rerunning a step is safe."
   :apply (lambda (&rest _) (denote-tree-swap--rename hitl-plan-current-target))
   :describe (lambda (&rest _) "rename note to its target sequence"))
 
+(defun denote-tree-swap--redate-from-json (json)
+  "Convert JSON object into `(NEW-ID REPO-SCOPE)' for the `redate' op."
+  (let ((new-id (denote-tree-swap--json-value
+                 json :new_id :new-id 'new_id 'new-id "new_id" "new-id"))
+        (repo-scope (denote-tree-swap--json-value
+                     json :repo_scope :repo-scope 'repo_scope 'repo-scope
+                     "repo_scope" "repo-scope")))
+    (list new-id (and repo-scope (not (eq repo-scope :json-false))))))
+
+(defun denote-tree-swap--redate-validate (new-id &optional _repo-scope)
+  "Return a problem string when NEW-ID is not a valid Denote identifier."
+  (unless (denote-tree-swap--valid-id-p new-id)
+    (format "Invalid identifier (expected YYYYMMDDTHHMMSS): %S" new-id)))
+
+(defun denote-tree-swap--redate-apply (new-id &optional repo-scope)
+  "Redate `hitl-plan-current-target' to NEW-ID.
+When REPO-SCOPE is non-nil (and not `:json-false'), also rewrites links in
+git-tracked non-note files.  Returns nil when already at NEW-ID."
+  (let* ((file (plist-get hitl-plan-current-target :file))
+         (current (denote-retrieve-filename-identifier file))
+         (scope (and repo-scope (not (eq repo-scope :json-false)))))
+    (if (equal current new-id)
+        nil
+      (denote-tree-redate file new-id scope))))
+
+(defun denote-tree-swap--redate-describe (new-id &optional repo-scope)
+  "Return a short description of redating a note to NEW-ID.
+Includes repo scope when REPO-SCOPE is non-nil."
+  (format "redate → %s%s"
+          new-id
+          (if (and repo-scope (not (eq repo-scope :json-false)))
+              " (repo)"
+            "")))
+
+(hitl-plan-register-op 'denote-tree 'redate
+  :label "redate note"
+  :queueable t
+  :schema '((:name "new_id" :type "string"
+                   :description "Target identifier (YYYYMMDDTHHMMSS)")
+            (:name "repo_scope" :type "boolean"
+                   :description "Also rewrite links in git-tracked non-note files"))
+  :from-json #'denote-tree-swap--redate-from-json
+  :validate #'denote-tree-swap--redate-validate
+  :apply #'denote-tree-swap--redate-apply
+  :describe #'denote-tree-swap--redate-describe)
+
 (defun denote-tree-swap--target (file seq to)
   "Return a swap target plist moving FILE (at SEQ) to sequence TO."
   (list :id (denote-retrieve-filename-identifier file) :from seq :seq to))
+
+(defun denote-tree-swap--redate-source-id (source)
+  "Resolve redate SOURCE (a Denote identifier or file path) to an identifier."
+  (cond
+   ((denote-tree-swap--valid-id-p source) source)
+   ((stringp source) (denote-retrieve-filename-identifier source))
+   (t (user-error "Invalid redate source: %S" source))))
+
+(defun denote-tree-swap--redate-step (entry repo-scope)
+  "Build a `redate' hitl step plist from ENTRY and REPO-SCOPE.
+ENTRY is a (FILE-OR-ID . NEW-ID) cons pair."
+  (let* ((source (car entry))
+         (new-id (cdr entry))
+         (id (denote-tree-swap--redate-source-id source)))
+    (unless (denote-tree-swap--valid-id-p id)
+      (user-error "Cannot determine identifier for %S" source))
+    (unless (denote-tree-swap--valid-id-p new-id)
+      (user-error "Invalid target identifier (expected YYYYMMDDTHHMMSS): %S" new-id))
+    (list :op (list 'redate new-id (and repo-scope (not (eq repo-scope :json-false))))
+          :target (list :id id :new-id new-id))))
+
+;;;###autoload
+(defun denote-tree-redate-create-plan (entries &optional repo-scope description)
+  "Return a saved, unexecuted hitl plan that redates ENTRIES.
+ENTRIES is a list of (FILE-OR-ID . NEW-ID) pairs.  When REPO-SCOPE is
+non-nil, each step also rewrites links in git-tracked non-note files.
+DESCRIPTION overrides the default plan summary."
+  (let ((scope (and repo-scope (not (eq repo-scope :json-false))))
+        (steps (seq-map (lambda (entry)
+                          (denote-tree-swap--redate-step entry repo-scope))
+                        entries)))
+    (hitl-plan-create
+     :domain 'denote-tree
+     :description (or description
+                      (format "Redate %d note%s%s"
+                              (length steps)
+                              (if (= (length steps) 1) "" "s")
+                              (if scope " (repo scope)" "")))
+     :execution 'steps
+     :steps steps)))
+
+;;;###autoload
+(defun denote-tree-redate-review (entries &optional repo-scope description)
+  "Open a hitl review buffer for redating ENTRIES and return the plan.
+Nothing is renamed until the plan is executed.  See
+`denote-tree-redate-create-plan' for ENTRIES, REPO-SCOPE, and DESCRIPTION."
+  (require 'hitl-plan-ui)
+  (let ((plan (denote-tree-redate-create-plan entries repo-scope description)))
+    (hitl-plan-review plan)
+    plan))
 
 ;;;###autoload
 (defun denote-tree-reseq-create-plan (reseq-plan operation-verb)

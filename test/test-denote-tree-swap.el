@@ -246,5 +246,108 @@ Binds `dir' and `hitl-plan-directory'."
       ;; one `move' per target runs the hook itself: three targets, three calls
       (should (= 3 calls)))))
 
+(ert-deftest denote-tree-swap-test/redate-op-registered-queueable ()
+  "The `redate' op is registered on `denote-tree' as queueable with schema."
+  (let ((spec (hitl-plan-queueable-spec 'denote-tree 'redate)))
+    (should spec)
+    (should (hitl-plan-op-spec-queueable spec))
+    (should (hitl-plan-op-spec-schema spec))))
+
+(ert-deftest denote-tree-swap-test/redate-json-and-validation ()
+  "JSON parsing, validation, and target sanitization normalize redate inputs."
+  (should (equal '("20200102T030405" nil)
+                 (denote-tree-swap--redate-from-json
+                  '(:new_id "20200102T030405" :repo_scope :json-false))))
+  (should (equal '("20200102T030405" t)
+                 (denote-tree-swap--redate-from-json
+                  '(("new_id" . "20200102T030405") ("repo_scope" . t)))))
+  (let ((ht (make-hash-table :test #'equal)))
+    (puthash "new_id" "20200102T030405" ht)
+    (puthash "repo_scope" t ht)
+    (should (equal '("20200102T030405" t)
+                   (denote-tree-swap--redate-from-json ht))))
+  (should-not (denote-tree-swap--redate-validate "20200102T030405"))
+  (should (stringp (denote-tree-swap--redate-validate "not-an-id")))
+  (should (equal '(:id "20240101T100000" :new-id "20200102T030405")
+                 (denote-tree-swap--sanitize-target
+                  '(("id" . "20240101T100000") ("new_id" . "20200102T030405")))))
+  (should-error (denote-tree-swap--sanitize-target '(:id "bad")) :type 'user-error))
+
+(ert-deftest denote-tree-swap-test/redate-plan-waits-and-rewrites-links ()
+  "Creating a redate plan touches nothing; executing redates notes and links."
+  (skip-unless (executable-find "git"))
+  (denote-tree-swap-test--with-notes
+      (("20240101T100000" "1" "Target") ("20240101T100100" "2" "Linker"))
+    (let* ((default-directory dir)
+           (target (denote-tree-swap-test--file dir "20240101T100000"))
+           (linker (denote-tree-swap-test--file dir "20240101T100100"))
+           (tracked (expand-file-name "README.org" dir)))
+      (with-temp-file linker
+        (insert "#+title:      Linker\n#+date:       [2024-01-01 Mon]\n"
+                "#+identifier: 20240101T100100\n#+signature: 2\n#+filetags:   :test:\n\n"
+                "See [[denote:20240101T100000][Target]].\n"))
+      (with-temp-file tracked
+        (insert "Ref [[denote:20240101T100000]].\n"))
+      (process-file "git" nil nil nil "init" "-q")
+      (process-file "git" nil nil nil "add" "README.org")
+      (let ((plan (denote-tree-redate-create-plan
+                   (list (cons target "20190203T040506")) t)))
+        (should (eq (hitl-plan-domain plan) 'denote-tree))
+        (should (= 1 (length (hitl-plan-steps plan))))
+        (should (file-exists-p target))
+        (should (equal "20240101T100000 → 20190203T040506"
+                       (cdr (denote-tree-swap--format
+                             (hitl-plan-step-target (car (hitl-plan-steps plan)))))))
+        (hitl-plan-execute plan)
+        (should (eq (hitl-plan-status plan) 'complete))
+        (should-not (file-exists-p target))
+        (should (denote-tree-swap-test--file dir "20190203T040506"))
+        (dolist (path (list linker tracked))
+          (with-temp-buffer
+            (insert-file-contents path)
+            (should (string-search "[[denote:20190203T040506]" (buffer-string)))))))))
+
+(ert-deftest denote-tree-swap-test/redate-plan-pauses-and-resumes ()
+  "A multi-note redate plan pauses after one step and resumes cleanly."
+  (denote-tree-swap-test--with-notes
+      (("20240101T100000" "1" "First") ("20240101T100100" "2" "Second"))
+    (let ((plan (denote-tree-redate-create-plan
+                 '(("20240101T100000" . "20180101T010101")
+                   ("20240101T100100" . "20190202T020202")))))
+      (denote-tree-swap--execute-one plan)
+      (should (eq (hitl-plan-status plan) 'paused))
+      (should (denote-tree-swap-test--file dir "20180101T010101"))
+      (should (denote-tree-swap-test--file dir "20240101T100100"))
+      (setq plan (hitl-plan-load (hitl-plan-id plan)))
+      (hitl-plan-execute plan)
+      (should (eq (hitl-plan-status plan) 'complete))
+      (should (denote-tree-swap-test--file dir "20180101T010101"))
+      (should (denote-tree-swap-test--file dir "20190202T020202")))))
+
+(ert-deftest denote-tree-swap-test/redate-mcp-create-and-exclude ()
+  "An MCP `denote-tree' redate plan supports step creation and exclusion."
+  (skip-unless (require 'hitl-plan-mcp nil t))
+  (denote-tree-swap-test--with-notes
+      (("20240101T100000" "1" "Keep") ("20240101T100100" "2" "Skip"))
+    (let* ((hitl-plan-agent-may-apply t)
+           (res (hitl-plan-mcp-create
+                 :domain "denote-tree"
+                 :execution "steps"
+                 :show nil
+                 :steps (vector
+                         (list :target '(:id "20240101T100000")
+                               :op "redate"
+                               :args '(:new_id "20170101T010101" :repo_scope :json-false))
+                         (list :target '(:id "20240101T100100")
+                               :op "redate"
+                               :args '(:new_id "20170202T020202" :repo_scope :json-false)))))
+           (plan-id (plist-get res :plan_id))
+           (plan (hitl-plan-load plan-id)))
+      (should (eq (hitl-plan-domain plan) 'denote-tree))
+      (should (= 2 (length (hitl-plan-steps plan))))
+      (hitl-plan-mcp-execute :plan_id plan-id :exclude [2])
+      (should (denote-tree-swap-test--file dir "20170101T010101"))
+      (should (denote-tree-swap-test--file dir "20240101T100100")))))
+
 (provide 'test-denote-tree-swap)
 ;;; test-denote-tree-swap.el ends here
