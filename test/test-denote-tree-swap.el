@@ -9,7 +9,7 @@
 (require 'cl-lib)
 (require 'denote-tree-swap)
 
-(defun denote-tree-test--make-org-note (dir id sig title)
+(defun denote-tree-swap-test--make-org-note (dir id sig title)
   "Create a minimal org Denote note in DIR and return its path."
   (let ((file (expand-file-name
                (concat id "==" sig "--" (downcase (replace-regexp-in-string " " "-" title)) ".org")
@@ -19,7 +19,7 @@
               "#+identifier: " id "\n#+signature: " sig "\n#+filetags:   :test:\n\nBody.\n"))
     file))
 
-(defun denote-tree-test--kill-dir-buffers (dir)
+(defun denote-tree-swap-test--kill-dir-buffers (dir)
   "Kill every buffer visiting a file under DIR without prompting."
   (let ((kill-buffer-query-functions nil))
     (seq-do (lambda (buf)
@@ -40,9 +40,9 @@ Binds `dir' and `hitl-plan-directory'."
           (denote-rename-confirmations nil))
      (unwind-protect
          (progn
-           (seq-do (lambda (s) (apply #'denote-tree-test--make-org-note dir s)) ',specs)
+           (seq-do (lambda (s) (apply #'denote-tree-swap-test--make-org-note dir s)) ',specs)
            ,@body)
-       (ignore-errors (denote-tree-test--kill-dir-buffers dir))
+       (ignore-errors (denote-tree-swap-test--kill-dir-buffers dir))
        (ignore-errors (delete-directory dir t)))))
 
 (defun denote-tree-swap-test--sig (dir id)
