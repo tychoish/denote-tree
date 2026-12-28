@@ -24,6 +24,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'seq)
 (require 'map)
 (require 'subr-x)
@@ -36,11 +37,13 @@
 (defvar savehist-additional-variables)
 (defvar display-buffer-alist)
 (defvar denote-file-types)
+(defvar denote-file-has-backlinks-function)
 (defvar denote-sequence-hierarchy-mode-map)
 (autoload 'annotated-completing-read-table "annotated-completing-read")
 
 (declare-function dired-get-marked-files "dired")
 (declare-function denote-tree-reseq-review "denote-tree-swap")
+(declare-function org-element-cache-reset "org-element")
 (declare-function flymake-make-diagnostic "flymake")
 (declare-function flycheck-define-generic-checker "flycheck")
 (declare-function flycheck-error-new-at "flycheck")
@@ -1797,6 +1800,334 @@ Restored when `denote-tree-mode' is disabled.")
       (when narrowed (narrow-to-region start end))
       (goto-char position))
     target))
+
+;;; Origin recovery via git pickaxe and identifier redating
+
+(defmacro denote-tree--with-visited (file &rest body)
+  "Run BODY in a buffer visiting FILE, killing the buffer afterwards if new."
+  (declare (indent 1))
+  `(let* ((--f ,file)
+          (--existing (get-file-buffer --f))
+          (--buf (find-file-noselect --f)))
+     (unwind-protect (with-current-buffer --buf ,@body)
+       (when (and (not --existing) (buffer-live-p --buf)
+                  (not (buffer-modified-p --buf)))
+         (kill-buffer --buf)))))
+
+(defun denote-tree--primary-directory ()
+  "Return the primary Denote directory as an expanded directory path."
+  (file-name-as-directory
+   (expand-file-name
+    (if (listp denote-directory) (car denote-directory) denote-directory))))
+
+(defun denote-tree--set-identifier (file new-id)
+  "Change FILE's #+identifier: and #+date: to NEW-ID (YYYYMMDDTHHMMSS) and rename.
+The caller rewrites links afterwards, so Denote's backlink guard is disabled."
+  (let ((path (expand-file-name file)))
+    (unless (file-exists-p path)
+      (error "File not found: %s" file))
+    (unless (string-match-p "\\`[0-9]\\{8\\}T[0-9]\\{6\\}\\'" new-id)
+      (user-error "Invalid identifier format (expected YYYYMMDDTHHMMSS): %s" new-id))
+    (let* ((iso (format "%s-%s-%sT%s:%s:%s"
+                        (substring new-id 0 4) (substring new-id 4 6)
+                        (substring new-id 6 8) (substring new-id 9 11)
+                        (substring new-id 11 13) (substring new-id 13 15)))
+           (date-str (format-time-string "[%Y-%m-%d %a %H:%M]"
+                                         (encode-time (parse-time-string iso))))
+           (enable-local-variables nil)
+           (revert-without-query '(".*"))
+           (large-file-warning-threshold nil)
+           (coding-system-for-read 'utf-8)
+           (coding-system-for-write 'utf-8)
+           (denote-save-buffers t)
+           (denote-file-has-backlinks-function #'ignore))
+      ;; `denote--file-has-backlinks-p' guarded older Denote releases.
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                ((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+                ((symbol-function 'denote--file-has-backlinks-p) (lambda (&rest _) nil)))
+        (denote-tree--with-visited path
+          (goto-char (point-min))
+          (if (re-search-forward "^#\\+identifier:.*$" nil t)
+              (replace-match (concat "#+identifier: " new-id))
+            (error "No #+identifier: found in %s" path))
+          (goto-char (point-min))
+          (when (re-search-forward "^#\\+date:.*$" nil t)
+            (replace-match (concat "#+date:       " date-str)))
+          (save-buffer)
+          (denote-rename-file-using-front-matter path)
+          (buffer-file-name))))))
+
+(defun denote-tree--files-containing (string files)
+  "Return the members of FILES whose contents include fixed STRING.
+Uses chunked `grep -lFZ' when available, falling back to Elisp scanning."
+  (if-let* ((grep (and files (executable-find "grep"))))
+      (with-temp-buffer
+        (let ((default-directory (denote-tree--primary-directory)))
+          (dolist (chunk (seq-partition files 400))
+            (apply #'process-file grep nil t nil "-lFZ" "-e" string "--" chunk)))
+        (split-string (buffer-string) "\0" t))
+    (with-temp-buffer
+      (let ((file-name-handler-alist nil)
+            (coding-system-for-read 'utf-8-unix)
+            (inhibit-modification-hooks t))
+        (seq-filter (lambda (f)
+                      (erase-buffer)
+                      (insert-file-contents f)
+                      (goto-char (point-min))
+                      (search-forward string nil t))
+                    files)))))
+
+(defun denote-tree--git-grep-files (string dir)
+  "Return absolute paths of files tracked by the git repo around DIR with STRING."
+  (when-let* ((root (locate-dominating-file dir ".git"))
+              (default-directory root))
+    (with-temp-buffer
+      (when (zerop (process-file "git" nil '(t nil) nil "grep" "-lFz" "-e" string))
+        (mapcar (lambda (f) (expand-file-name f root))
+                (split-string (buffer-string) "\0" t))))))
+
+(defun denote-tree--apply-link-replacements (old-id new-id target-files)
+  "Replace occurrences of OLD-ID with NEW-ID in TARGET-FILES.
+Saves modified buffers and returns the total replacement count."
+  (let ((count 0)
+        (enable-local-variables nil)
+        (revert-without-query '(".*"))
+        (large-file-warning-threshold nil)
+        (coding-system-for-read 'utf-8)
+        (coding-system-for-write 'utf-8))
+    (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+              ((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+      (dolist (path target-files)
+        (when (file-exists-p path)
+          (denote-tree--with-visited path
+            (goto-char (point-min))
+            (while (search-forward old-id nil t)
+              (replace-match new-id t t)
+              (cl-incf count))
+            (when (buffer-modified-p)
+              (when (derived-mode-p 'org-mode)
+                (ignore-errors (org-element-cache-reset)))
+              (save-buffer))))))
+    count))
+
+;;;###autoload
+(defun denote-tree-find-authorship (phrase &optional pathspecs show)
+  "Return the earliest commit, across all refs, that introduced PHRASE.
+PATHSPECS limit the search; SHOW adds up to 20 matching diff lines.
+Runs in the git repository containing variable `denote-directory'.
+Returns a plist with :commit, :date (iso-strict), :subject, and optional
+:excerpt, or nil when no commit matches."
+  (let* ((dir (denote-tree--primary-directory))
+         (default-directory (or (locate-dominating-file dir ".git") dir))
+         (specs (or pathspecs '("."))))
+    (unless (executable-find "git")
+      (error "Git is not available"))
+    (let ((commit
+           (with-temp-buffer
+             (apply #'process-file "git" nil '(t nil) nil
+                    "log" "--all" "--reverse" "-S" phrase "--format=%H" "--" specs)
+             (goto-char (point-min))
+             (buffer-substring (point) (line-end-position)))))
+      (unless (string-empty-p commit)
+        (let ((info (with-temp-buffer
+                      (process-file "git" nil t nil "log" "-1" "--date=iso-strict"
+                                    "--format=%ad%x00%s" commit)
+                      (split-string (string-trim-right (buffer-string)) "\0"))))
+          (append
+           (list :commit commit :date (car info) :subject (cadr info))
+           (when show
+             (list :excerpt
+                   (with-temp-buffer
+                     (apply #'process-file "git" nil t nil "show" commit "--" specs)
+                     (let (lines)
+                       (goto-char (point-min))
+                       (while (not (eobp))
+                         (let ((line (buffer-substring (point) (line-end-position))))
+                           (when (string-search phrase line) (push line lines)))
+                         (forward-line 1))
+                       (mapconcat #'identity (seq-take (nreverse lines) 20) "\n")))))))))))
+
+;;;###autoload
+(defun denote-tree-redate (file new-id &optional repo-scope)
+  "Backdate FILE's identifier to NEW-ID and rewrite links to it.
+NEW-ID must have format YYYYMMDDTHHMMSS.  Rewrites links inside variable
+`denote-directory'; when REPO-SCOPE is non-nil, also rewrites git-tracked
+files in the enclosing repository.  Returns a plist with :new-path,
+:old-identifier, :new-identifier, and :links-updated."
+  (let* ((path (expand-file-name file))
+         (_ (unless (file-exists-p path)
+              (error "File not found: %s" file)))
+         (old-id (denote-retrieve-filename-identifier path))
+         (new-path (denote-tree--set-identifier path new-id))
+         (count 0))
+    (when (and new-path old-id (not (string= old-id new-id)))
+      (let* ((dir (denote-tree--primary-directory))
+             (note-paths (denote-directory-files))
+             (note-matches (denote-tree--files-containing old-id note-paths))
+             (repo-matches (when repo-scope
+                             (denote-tree--git-grep-files old-id dir)))
+             (targets (delete-dups
+                       (mapcar #'expand-file-name
+                               (append note-matches repo-matches)))))
+        (setq count (denote-tree--apply-link-replacements
+                     old-id new-id targets))))
+    (list :new-path new-path
+          :old-identifier old-id
+          :new-identifier new-id
+          :links-updated count)))
+
+(defun denote-tree--iso-to-identifier (iso-date)
+  "Convert ISO-DATE timestamp string to a Denote identifier YYYYMMDDTHHMMSS.
+Preserves the wall-clock date and time components from ISO-DATE."
+  (if (and (stringp iso-date)
+           (string-match
+            (concat "\\`\\([0-9]\\{4\\}\\)-\\([0-9]\\{2\\}\\)-\\([0-9]\\{2\\}\\)"
+                    "T\\([0-9]\\{2\\}\\):\\([0-9]\\{2\\}\\):\\([0-9]\\{2\\}\\)")
+            iso-date))
+      (concat (match-string 1 iso-date)
+              (match-string 2 iso-date)
+              (match-string 3 iso-date)
+              "T"
+              (match-string 4 iso-date)
+              (match-string 5 iso-date)
+              (match-string 6 iso-date))
+    (error "Cannot parse ISO timestamp: %s" iso-date)))
+
+(defun denote-tree--increment-identifier (id)
+  "Return Denote identifier ID advanced by one second."
+  (let* ((year (string-to-number (substring id 0 4)))
+         (month (string-to-number (substring id 4 6)))
+         (day (string-to-number (substring id 6 8)))
+         (hour (string-to-number (substring id 9 11)))
+         (min (string-to-number (substring id 11 13)))
+         (sec (string-to-number (substring id 13 15)))
+         (time (encode-time (list sec min hour day month year nil nil 0)))
+         (next (time-add time 1)))
+    (format-time-string "%Y%m%dT%H%M%S" next t)))
+
+(defun denote-tree--unique-identifier (id exclude-file)
+  "Return an identifier based on ID not used by any note other than EXCLUDE-FILE.
+Advances by one second until no collision exists in variable
+`denote-directory'."
+  (let ((candidate id)
+        (excluded (and exclude-file (expand-file-name exclude-file))))
+    (while (when-let* ((existing (denote-get-path-by-id candidate)))
+             (or (null excluded)
+                 (not (equal (expand-file-name existing) excluded))))
+      (setq candidate (denote-tree--increment-identifier candidate)))
+    candidate))
+
+(defun denote-tree--origin-prose-line-p (line)
+  "Return non-nil if trimmed LINE looks like body prose for origin search."
+  (and (not (string-empty-p line))
+       (not (string-match-p "\\`\\(?:#\\+\\|\\*\\|#\\|:\\)" line))))
+
+(defun denote-tree--origin-default-phrase (file)
+  "Return a default search phrase extracted from FILE's body, or nil.
+Skips frontmatter, blank lines, and headings, capping the result at 72 chars."
+  (with-temp-buffer
+    (insert-file-contents file nil 0 4096)
+    (goto-char (point-min))
+    (when (looking-at "\\(?:---\\|\\+\\+\\+\\)[ \t]*\n")
+      (let ((delim (string-trim (match-string 0))))
+        (forward-line 1)
+        (if (re-search-forward (concat "^" (regexp-quote delim) "[ \t]*$") nil t)
+            (forward-line 1)
+          (goto-char (point-min)))))
+    (let (phrase)
+      (while (and (not phrase) (not (eobp)))
+        (let ((line (string-trim (buffer-substring-no-properties
+                                  (line-beginning-position)
+                                  (line-end-position)))))
+          (when (denote-tree--origin-prose-line-p line)
+            (setq phrase (if (> (length line) 72)
+                             (string-trim (substring line 0 72))
+                           line))))
+        (forward-line 1))
+      phrase)))
+
+(defun denote-tree--origin-preview-buffer (file old-id new-id raw-id phrase hit repo-scope)
+  "Build and return *Denote Origin Preview* for redating FILE.
+OLD-ID is replaced by NEW-ID (derived from RAW-ID).  PHRASE is the search
+string, HIT is the plist returned by `denote-tree-find-authorship', and
+REPO-SCOPE indicates whether tracked non-note files are also rewritten."
+  (let ((buf (get-buffer-create "*Denote Origin Preview*"))
+        (commit (plist-get hit :commit))
+        (date (plist-get hit :date))
+        (subject (plist-get hit :subject))
+        (excerpt (plist-get hit :excerpt)))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (format "Note:    %s\n" (file-name-nondirectory file)))
+        (insert (format "ID:      %s -> %s%s\n"
+                        old-id new-id
+                        (if (equal raw-id new-id)
+                            ""
+                          (format " (offset from %s for uniqueness)" raw-id))))
+        (insert (format "Scope:   %s\n" (if repo-scope "repo" "notes")))
+        (insert (format "Phrase:  %s\n" phrase))
+        (insert (format "Commit:  %s\n" (substring commit 0 (min 12 (length commit)))))
+        (insert (format "Date:    %s\n" date))
+        (insert (format "Subject: %s\n" (or subject "")))
+        (when (and (stringp excerpt) (not (string-empty-p excerpt)))
+          (insert "\nMatching diff lines:\n")
+          (insert excerpt)
+          (unless (string-suffix-p "\n" excerpt)
+            (insert "\n"))))
+      (goto-char (point-min))
+      (special-mode))
+    buf))
+
+;;;###autoload
+(defun denote-tree-redate-from-git (&optional file phrase repo-scope)
+  "Find FILE's earliest git origin matching PHRASE and redate it.
+Uses `denote-tree-find-authorship' to pickaxe-search git history across
+all refs, previews the matched commit and diff lines, and asks for
+confirmation before calling `denote-tree-redate' to update the note's
+identifier, date, filename, and links.  When REPO-SCOPE is non-nil,
+rewrites links in git-tracked non-note files as well."
+  (interactive)
+  (let* ((target (or file (denote-tree-target-file "Note to redate: ")))
+         (default-phrase (or phrase
+                             (and (use-region-p)
+                                  (buffer-file-name)
+                                  (equal (expand-file-name (buffer-file-name))
+                                         (expand-file-name target))
+                                  (string-trim (buffer-substring-no-properties
+                                                (region-beginning) (region-end))))
+                             (denote-tree--origin-default-phrase target)))
+         (query (or phrase (read-string "Unique phrase for git pickaxe: " default-phrase))))
+    (when (string-empty-p (string-trim query))
+      (user-error "Search phrase must not be empty"))
+    (let ((hit (denote-tree-find-authorship query nil t)))
+      (unless hit
+        (user-error "No commit found introducing: %s" query))
+      (let* ((old-id (denote-retrieve-filename-identifier target))
+             (raw-id (denote-tree--iso-to-identifier (plist-get hit :date)))
+             (new-id (denote-tree--unique-identifier raw-id target)))
+        (if (equal old-id new-id)
+            (progn
+              (message "Note already has origin identifier %s." new-id)
+              nil)
+          (let ((prev-buf (denote-tree--origin-preview-buffer
+                           target old-id new-id raw-id query hit repo-scope)))
+            (unwind-protect
+                (progn
+                  (pop-to-buffer prev-buf)
+                  (if (yes-or-no-p (format "Redate %s: %s -> %s? "
+                                           (file-name-nondirectory target)
+                                           old-id new-id))
+                      (let ((res (denote-tree-redate target new-id repo-scope)))
+                        (message "Redated %s -> %s (%s); updated %d link(s)."
+                                 old-id
+                                 (plist-get res :new-identifier)
+                                 (file-name-nondirectory (plist-get res :new-path))
+                                 (or (plist-get res :links-updated) 0))
+                        res)
+                    (message "Redate cancelled; no files were changed.")
+                    nil))
+              (denote-tree--dismiss-repack-preview prev-buf))))))))
 
 (defconst denote-tree--hierarchy-bindings
   '(("s" . denote-tree-new-sibling)

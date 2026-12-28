@@ -9,6 +9,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'cl-lib)
 (require 'denote-tree)
 (require 'annotated-completing-read)
 
@@ -2074,3 +2075,131 @@ line: `denote-sequence-hierarchy-level' and `denote-sequence-hierarchy-file'
                    (denote-dash-global--disable-advice)))
                '(t nil))))
         (delete-directory dir t)))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; Origin recovery via git pickaxe
+
+(ert-deftest denote-tree-test/iso-to-identifier ()
+  "Converts iso-strict timestamps to YYYYMMDDTHHMMSS preserving wall clock."
+  (should (equal "20240315T142210"
+                 (denote-tree--iso-to-identifier "2024-03-15T14:22:10-05:00")))
+  (should (equal "20251231T235959"
+                 (denote-tree--iso-to-identifier "2025-12-31T23:59:59Z")))
+  (should-error (denote-tree--iso-to-identifier "not-a-timestamp")))
+
+(ert-deftest denote-tree-test/increment-identifier ()
+  "Advances identifiers by one second across minute and year boundaries."
+  (should (equal "20240315T142211"
+                 (denote-tree--increment-identifier "20240315T142210")))
+  (should (equal "20260101T000000"
+                 (denote-tree--increment-identifier "20251231T235959"))))
+
+(ert-deftest denote-tree-test/unique-identifier ()
+  "Offsets collisions by one second while excluding the target note itself."
+  (let ((dir (make-temp-file "denote-tree-id-" t)))
+    (unwind-protect
+        (let* ((denote-directory (list dir))
+               (a (denote-tree-test--make-org-note dir "20240315T142210" nil "First"))
+               (_b (denote-tree-test--make-org-note dir "20240315T142211" nil "Second"))
+               (other (denote-tree-test--make-org-note dir "20260101T120000" nil "Imported")))
+          (should (equal "20240315T142212"
+                         (denote-tree--unique-identifier "20240315T142210" other)))
+          (should (equal "20240315T142210"
+                         (denote-tree--unique-identifier "20240315T142210" a))))
+      (delete-directory dir t))))
+
+(ert-deftest denote-tree-test/origin-default-phrase ()
+  "Extracts first substantive body line, skipping frontmatter and headings."
+  (let ((dir (make-temp-file "denote-tree-phrase-" t)))
+    (unwind-protect
+        (let ((org-file (expand-file-name "note.org" dir))
+              (md-file (expand-file-name "note.md" dir))
+              (long-file (expand-file-name "long.org" dir)))
+          (with-temp-file org-file
+            (insert "#+title: Test\n#+identifier: 20260101T000000\n\n"
+                    "* Heading\n:PROPERTIES:\n:ID: abc\n:END:\n\n"
+                    "Distinctive origin sentence.\n"))
+          (with-temp-file md-file
+            (insert "---\ntitle: \"MD\"\ndate: 2026-01-01\n---\n\n"
+                    "# Heading\n\nMarkdown origin line.\n"))
+          (with-temp-file long-file
+            (insert "#+title: Long\n\n" (make-string 100 ?x) "\n"))
+          (should (equal "Distinctive origin sentence."
+                         (denote-tree--origin-default-phrase org-file)))
+          (should (equal "Markdown origin line."
+                         (denote-tree--origin-default-phrase md-file)))
+          (should (= 72 (length (denote-tree--origin-default-phrase long-file)))))
+      (delete-directory dir t))))
+
+(ert-deftest denote-tree-test/redate-from-git-workflow ()
+  "Pickaxe-finds origin commit, previews it, respects decline, and redates."
+  (skip-unless (executable-find "git"))
+  (let ((dir (make-temp-file "denote-tree-git-" t)))
+    (unwind-protect
+        (let* ((default-directory dir)
+               (denote-directory dir)
+               (denote-rename-confirmations nil)
+               (process-environment
+                (append '("GIT_AUTHOR_DATE=2023-07-04T09:15:30-05:00"
+                          "GIT_COMMITTER_DATE=2023-07-04T09:15:30-05:00")
+                        process-environment)))
+          (process-file "git" nil nil nil "init" "-q")
+          (process-file "git" nil nil nil "config" "user.email" "t@example.com")
+          (process-file "git" nil nil nil "config" "user.name" "t")
+          (with-temp-file (expand-file-name "legacy.txt" dir)
+            (insert "A very distinctive legacy sentence.\n"))
+          (process-file "git" nil nil nil "add" "legacy.txt")
+          (process-file "git" nil nil nil "commit" "-q" "-m" "original draft")
+          (let* ((note (denote-tree-test--make-org-note
+                        dir "20261227T100000" nil "Imported"))
+                 (linker (denote-tree-test--make-org-note
+                          dir "20261227T110000" nil "Linker"))
+                 (tracked (expand-file-name "README.org" dir)))
+            (with-temp-file note
+              (insert "#+title:      Imported\n"
+                      "#+date:       [2026-12-27 Sun 10:00]\n"
+                      "#+identifier: 20261227T100000\n\n"
+                      "A very distinctive legacy sentence.\n"))
+            (with-temp-file linker
+              (insert "#+title:      Linker\n"
+                      "#+date:       [2026-12-27 Sun 11:00]\n"
+                      "#+identifier: 20261227T110000\n\n"
+                      "See [[denote:20261227T100000][Imported]].\n"))
+            (with-temp-file tracked
+              (insert "Ref [[denote:20261227T100000]]\n"))
+            (process-file "git" nil nil nil "add" "README.org")
+            ;; Missing phrase errors cleanly.
+            (should-error
+             (denote-tree-redate-from-git note "phrase-that-does-not-exist")
+             :type 'user-error)
+            ;; Direct find-authorship returns nil on miss and plist on hit.
+            (should-not (denote-tree-find-authorship "phrase-that-does-not-exist"))
+            (let ((hit (denote-tree-find-authorship "very distinctive legacy sentence" nil t)))
+              (should (equal "original draft" (plist-get hit :subject)))
+              (should (string-search "distinctive" (plist-get hit :excerpt))))
+            ;; Declining leaves file untouched and closes preview.
+            (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) nil)))
+              (should-not (denote-tree-redate-from-git
+                           note "very distinctive legacy sentence"))
+              (should (file-exists-p note))
+              (should-not (get-buffer "*Denote Origin Preview*")))
+            ;; Confirming with repo-scope redates file, rewrites note + tracked links.
+            (cl-letf (((symbol-function 'yes-or-no-p) (lambda (_) t)))
+              (let ((res (denote-tree-redate-from-git
+                          note "very distinctive legacy sentence" t)))
+                (should (equal "20230704T091530" (plist-get res :new-identifier)))
+                (should (file-exists-p (plist-get res :new-path)))
+                (should-not (file-exists-p note))
+                (should (= 2 (plist-get res :links-updated)))
+                (should-not (get-buffer "*Denote Origin Preview*"))
+                (dolist (p (list linker tracked))
+                  (with-temp-buffer
+                    (insert-file-contents p)
+                    (should (string-search "[[denote:20230704T091530]"
+                                           (buffer-string)))))
+                ;; Re-running when already at origin ID is a no-op.
+                (should-not (denote-tree-redate-from-git
+                             (plist-get res :new-path)
+                             "very distinctive legacy sentence"))))))
+      (denote-tree-test--kill-dir-buffers dir)
+      (delete-directory dir t))))
