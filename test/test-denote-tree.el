@@ -1478,8 +1478,8 @@ line: `denote-sequence-hierarchy-level' and `denote-sequence-hierarchy-file'
   (get-text-property (point) 'denote-sequence-hierarchy-level))
 
 (defmacro denote-tree-test--with-hierarchy-buffer (&rest body)
-  "Run BODY in a temp buffer populated like a real hierarchy view, with
-`outline-minor-mode' configured the same way `denote-sequence-hierarchy-mode' does."
+  "Run BODY in a temp buffer populated like a real hierarchy view.
+Configures `outline-minor-mode' to match `denote-sequence-hierarchy-mode'."
   `(with-temp-buffer
      (denote-tree-test--insert-hierarchy-tree denote-tree-test--hierarchy-tree)
      (setq-local outline-regexp "[\s[:alnum:]]+")
