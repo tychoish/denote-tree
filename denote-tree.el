@@ -39,7 +39,6 @@
 (defvar denote-file-types)
 (defvar denote-file-has-backlinks-function)
 (defvar denote-sequence-hierarchy-mode-map)
-(autoload 'annotated-completing-read-table "annotated-completing-read")
 
 (declare-function dired-get-marked-files "dired")
 (declare-function denote-tree-reseq-review "denote-tree-swap")
@@ -374,15 +373,21 @@ PROMPT overrides the default prompt text.  DEFAULT-FILE, or
                          (if default-label
                              (format "Note (default %s): " default-label)
                            "Note: ")))
-         (table (annotated-completing-read-table
-                 labels
-                 :annotation (lambda (cand)
-                               (when-let* ((f (cdr (assoc cand labels))))
-                                 (format "  %s" (denote-tree--note-annotation f))))
-                 :predicate nil)))
-    (let ((choice (completing-read prompt-str table nil t nil nil default-label)))
-      (or (cdr (assoc choice labels))
-          (user-error "No note selected")))))
+         (table (seq-map (lambda (pair)
+                           (cons (car pair)
+                                 (cons (denote-tree--note-annotation (cdr pair))
+                                       (cdr pair))))
+                         labels))
+         (choice (annotated-completing-read
+                  table
+                  :prompt prompt-str
+                  :require-match t
+                  :category 'file
+                  :default default-label)))
+    (cond
+     ((member choice candidates) choice)
+     ((cdr (assoc choice labels)))
+     (t (user-error "No note selected")))))
 
 ;;;###autoload
 (defun denote-tree-target-file (&optional prompt require-sequence)

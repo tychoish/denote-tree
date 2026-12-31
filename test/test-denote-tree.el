@@ -1849,6 +1849,38 @@ Configures `outline-minor-mode' to match `denote-sequence-hierarchy-mode'."
       (ignore-errors (denote-tree-test--kill-dir-buffers dir))
       (ignore-errors (delete-directory dir t)))))
 
+(ert-deftest denote-tree-test/note-prompt-uses-acr ()
+  "Prompt uses `annotated-completing-read' and resolves candidates to file paths."
+  (let ((dir (make-temp-file "denote-tree-test-" t)))
+    (unwind-protect
+        (let* ((seq-file (denote-tree-test--make-org-note dir "20240101T100000" "1a" "Seq Note"))
+               (plain-file (denote-tree-test--make-org-note dir "20240101T110000" nil "Plain Note"))
+               (files (list seq-file plain-file))
+               captured-metadata
+               captured-ann
+               captured-default
+               (next-fn (lambda (cand) cand)))
+          (cl-letf (((symbol-function 'completing-read)
+                     (lambda (_prompt collection _pred require-match _init _hist def &rest _)
+                       (should require-match)
+                       (setq captured-default def
+                             captured-metadata (cdr (funcall collection "" nil 'metadata))
+                             captured-ann (funcall (alist-get 'annotation-function captured-metadata)
+                                                   "[d:1a] Seq Note"))
+                       (funcall next-fn "[d:1a] Seq Note"))))
+            (should (equal (denote-tree-note-prompt "Pick: " plain-file files) seq-file))
+            (should (eq (alist-get 'category captured-metadata) 'file))
+            (should (stringp captured-ann))
+            (should (string-match-p "[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}" captured-ann))
+            (should (equal captured-default "Plain Note"))
+            (setq next-fn (lambda (_) ""))
+            (should (equal (denote-tree-note-prompt nil plain-file files) plain-file))
+            (should-error (denote-tree-note-prompt "Pick: " nil files) :type 'user-error)
+            (setq next-fn (lambda (_) (signal 'quit nil)))
+            (should (equal (denote-tree-note-prompt nil plain-file files) plain-file))))
+      (ignore-errors (denote-tree-test--kill-dir-buffers dir))
+      (ignore-errors (delete-directory dir t)))))
+
 (provide 'test-denote-tree)
 ;;; test-denote-tree.el ends here
 
