@@ -806,7 +806,16 @@ the *second* slot instead of the first."
                          (lambda (plan &rest _) (setq reviewed plan))))
                 (denote-tree-repack-children "")
                 (should reviewed)
-                (should (= 1 (length (hitl-plan-steps reviewed))))
+                (should (= 4 (length (hitl-plan-steps reviewed))))
+                (should (string-match-p
+                         "4 → 3.*four"
+                         (downcase (cdr (denote-tree-swap--format
+                                         (hitl-plan-step-target
+                                          (car (hitl-plan-steps reviewed))))))))
+                (should-error (hitl-plan-execute reviewed nil 1))
+                (setf (hitl-plan-step-status (car (hitl-plan-steps reviewed))) 'skipped)
+                (should-error (hitl-plan-execute reviewed))
+                (setf (hitl-plan-step-status (car (hitl-plan-steps reviewed))) 'pending)
                 ;; Nothing renamed before plan execution.
                 (should (directory-files dir nil "20240101T120000==4--"))
                 (should (directory-files dir nil "20240101T135000==5a--"))
@@ -816,11 +825,8 @@ the *second* slot instead of the first."
                 (should (directory-files dir nil "20240101T125000==3a--"))
                 (should (directory-files dir nil "20240101T130000==4--"))
                 (should (directory-files dir nil "20240101T135000==4a--"))
-                (should (= 1 (length after-calls)))
-                ;; Re-running the same repack triples is idempotent.
-                (let* ((op (hitl-plan-step-op (car (hitl-plan-steps reviewed))))
-                       (renames (nth 1 (hitl-plan-op-args op))))
-                  (should-not (denote-tree-swap--repack renames))))
+                (should (= 1 (length after-calls))))
+
             (remove-hook 'denote-tree-after-reseq-functions hook-fn)))
       (ignore-errors (denote-tree-test--kill-dir-buffers dir))
       (ignore-errors (delete-directory dir t)))))

@@ -67,6 +67,10 @@
         (new-id (plist-get target :new-id)))
     (cons (or (denote-tree-swap--file-for-id id) id)
           (cond
+           ((and from seq (plist-get target :repack))
+            (format "%s → %s %s" from seq
+                    (denote-retrieve-filename-title
+                     (denote-tree-swap--file-for-id id))))
            ((and from seq) (format "%s → %s" from seq))
            (new-id (format "%s → %s" id new-id))
            (t (or (plist-get target :label)
@@ -132,7 +136,8 @@ an interruption finishes only the remaining renames."
   :label "Denote tree"
   :resolve-target #'denote-tree-swap--resolve
   :sanitize-target #'denote-tree-swap--sanitize-target
-  :format-target #'denote-tree-swap--format)
+  :format-target #'denote-tree-swap--format
+  :driver #'denote-tree-swap--driver)
 
 (hitl-plan-register-op 'denote-tree 'move
   :label "move subtree"
@@ -203,6 +208,34 @@ an error before staging begins."
   :label "repack children"
   :apply (lambda (_prefix renames) (denote-tree-swap--repack renames))
   :describe #'denote-tree-swap--repack-describe)
+
+(defun denote-tree-swap--driver (plan op steps resolved)
+  "Execute PLAN's OP over STEPS with RESOLVED targets."
+  (ignore resolved)
+  (if (eq (hitl-plan-op-name op) 'repack-item)
+      (let* ((all (hitl-plan-steps plan))
+             (pending (seq-filter (lambda (step)
+                                    (eq (hitl-plan-step-status step) 'pending))
+                                  all)))
+        (unless (and (= (length pending) (length steps))
+                     (seq-every-p (lambda (step)
+                                    (memq (hitl-plan-step-status step) '(pending done)))
+                                  all))
+          (user-error "Repack requires all remaining items; partial execution is unsafe"))
+        (let ((inhibit-quit t))
+          (denote-tree-swap--repack
+           (seq-map (lambda (step)
+                      (let ((target (hitl-plan-step-target step)))
+                        (list (plist-get target :id) (plist-get target :from)
+                              (plist-get target :seq))))
+                    pending)))
+        (seq-do (lambda (step) (hitl-plan-run-step plan step op)) pending))
+    (seq-do (lambda (step) (hitl-plan-run-step plan step op)) steps)))
+
+(hitl-plan-register-op 'denote-tree 'repack-item
+  :label "repack note"
+  :apply (lambda (&rest _) nil)
+  :describe (lambda (&rest _) "repack note"))
 
 (defun denote-tree-swap--redate-from-json (json)
   "Convert JSON object into `(NEW-ID REPO-SCOPE)' for the `redate' op."
@@ -308,32 +341,25 @@ Nothing is renamed until the plan is executed.  See
 (defun denote-tree-repack-create-plan (repack-plan prefix)
   "Return a saved, unexecuted hitl plan that atomically executes REPACK-PLAN.
 REPACK-PLAN is a list of `(FILE . NEW-SEQ)' pairs from
-`denote-tree--repack-plan'; all renames are staged together inside a
-single `repack' step so sibling compaction never collides.  PREFIX is
+`denote-tree--repack-plan'.  Review one step per file; the batch driver
+rejects partial execution and stages every rename together.  PREFIX is
 the parent sequence string, or nil for root."
   (unless repack-plan
     (user-error "Nothing to repack for %s" (or prefix "(root)")))
-  (let* ((renames (seq-map (pcase-lambda (`(,file . ,new-seq))
-                             (list (denote-retrieve-filename-identifier file)
-                                   (denote-retrieve-filename-signature file)
-                                   new-seq))
-                           repack-plan))
-         (first-id (caar renames))
-         (target (list :id first-id
-                       :from (or prefix "(root)")
-                       :seq (format "%d rename%s"
-                                    (length renames)
-                                    (if (= (length renames) 1) "" "s")))))
+  (let ((steps (seq-map
+                (pcase-lambda (`(,file . ,new-seq))
+                  (list :id (denote-retrieve-filename-identifier file)
+                        :from (denote-retrieve-filename-signature file)
+                        :repack t
+                        :seq new-seq))
+                repack-plan)))
     (hitl-plan-create
      :domain 'denote-tree
-     :description (format "Repack %d note%s under %s"
-                          (length renames)
-                          (if (= (length renames) 1) "" "s")
-                          (or prefix "(root)"))
-     :execution 'steps
+     :description (format "Repack %d notes under %s" (length steps) (or prefix "(root)"))
+     :execution 'bulk
      :metadata (list :repack t)
-     :steps (list (list :op (list 'repack prefix renames)
-                        :target target)))))
+     :targets steps
+     :ops '(repack-item))))
 
 ;;;###autoload
 (defun denote-tree-repack-review (repack-plan prefix)
