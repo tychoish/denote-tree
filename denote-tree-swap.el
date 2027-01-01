@@ -65,7 +65,9 @@
         (from (plist-get target :from))
         (seq (plist-get target :seq))
         (new-id (plist-get target :new-id)))
-    (cons (or (denote-tree-swap--file-for-id id) id)
+    (cons (if (plist-get target :repack)
+              ""
+            (or (denote-tree-swap--file-for-id id) id))
           (cond
            ((and from seq (plist-get target :repack))
             (format "%s → %s %s" from seq
